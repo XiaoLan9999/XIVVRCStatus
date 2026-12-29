@@ -40,7 +40,7 @@ public sealed class Plugin : IDalamudPlugin
         Configuration.Normalize();
         ActionTracker = new ActionTrackerService(Configuration);
         ChatboxService = new VrcChatboxService(Configuration, ActionTracker);
-        ActionTracker.StatusChanged += ChatboxService.RequestImmediateSend;
+        ActionTracker.StatusChanged += ChatboxService.RequestStatusCheck;
         MainWindow = new MainWindow(this);
 
         WindowSystem.AddWindow(MainWindow);
@@ -67,7 +67,7 @@ public sealed class Plugin : IDalamudPlugin
 
         WindowSystem.RemoveAllWindows();
         MainWindow.Dispose();
-        ActionTracker.StatusChanged -= ChatboxService.RequestImmediateSend;
+        ActionTracker.StatusChanged -= ChatboxService.RequestStatusCheck;
         ActionTracker.Dispose();
 
         CommandManager.RemoveHandler(CommandName);

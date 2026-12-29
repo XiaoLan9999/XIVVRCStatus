@@ -8,12 +8,27 @@ public sealed class VrcChatboxService
 {
     private readonly Configuration configuration;
     private readonly StatusProvider statusProvider;
-    private DateTime nextSendUtc = DateTime.UtcNow.AddSeconds(1);
+    private readonly TimeProvider clock;
+    private readonly Action<byte[], IPEndPoint> sendPacket;
+    private long lastRefresh;
+    private long? lastAttempt;
+    private int refreshDelay = 1;
+    private bool refreshRequested;
+    private volatile bool statusChanged;
 
     public VrcChatboxService(Configuration configuration, ActionTrackerService actionTracker)
+        : this(configuration, new StatusProvider(configuration, actionTracker), TimeProvider.System, SendUdp)
+    {
+    }
+
+    internal VrcChatboxService(Configuration configuration, StatusProvider statusProvider,
+        TimeProvider clock, Action<byte[], IPEndPoint> sendPacket)
     {
         this.configuration = configuration;
-        statusProvider = new StatusProvider(configuration, actionTracker);
+        this.statusProvider = statusProvider;
+        this.clock = clock;
+        this.sendPacket = sendPacket;
+        lastRefresh = clock.GetTimestamp();
     }
 
     public DateTime? LastSentUtc { get; private set; }
@@ -22,32 +37,53 @@ public sealed class VrcChatboxService
 
     public void Update()
     {
+        if (statusProvider.UpdateDuty(clock.GetUtcNow().UtcDateTime)
+            && configuration.ActiveStatusTemplate.Contains("{duty_progress}", StringComparison.OrdinalIgnoreCase))
+        {
+            // Consecutive duties can render identical completion messages.
+            RequestImmediateSend();
+        }
+
         if (!configuration.Enabled)
         {
             return;
         }
 
-        var now = DateTime.UtcNow;
-        if (now < nextSendUtc)
+        var now = clock.GetTimestamp();
+        var refreshDue = refreshRequested || clock.GetElapsedTime(lastRefresh, now).TotalSeconds >= refreshDelay;
+        if (!refreshDue && !statusChanged)
         {
             return;
         }
 
-        nextSendUtc = now.AddSeconds(Math.Clamp(configuration.RefreshIntervalSeconds, 1, 300));
-        SendStatus();
+        if (lastAttempt is { } previous && clock.GetElapsedTime(previous, now) < TimeSpan.FromSeconds(1))
+        {
+            return;
+        }
+
+        lastAttempt = now;
+        refreshRequested = false;
+        statusChanged = false;
+        var sent = TrySendStatus(skipUnchanged: !refreshDue);
+        if (refreshDue || sent)
+        {
+            lastRefresh = now;
+            refreshDelay = Math.Clamp(configuration.RefreshIntervalSeconds, 1, 300);
+        }
     }
 
-    public void RequestImmediateSend()
-    {
-        nextSendUtc = DateTime.MinValue;
-    }
+    public void RequestImmediateSend() => refreshRequested = true;
+
+    internal void RequestStatusCheck() => statusChanged = true;
 
     public string GetPreview()
     {
         return TryBuildStatus(out var message, out var error) ? message : error;
     }
 
-    public bool SendStatus()
+    public bool SendStatus() => TrySendStatus(skipUnchanged: false);
+
+    private bool TrySendStatus(bool skipUnchanged)
     {
         if (!TryBuildStatus(out var message, out var error))
         {
@@ -55,7 +91,13 @@ public sealed class VrcChatboxService
             return false;
         }
 
-        return SendText(message);
+        if ((skipUnchanged && message == LastMessage) || !SendText(message))
+        {
+            return false;
+        }
+
+        statusProvider.MarkSent();
+        return true;
     }
 
     public bool ClearChatbox()
@@ -111,10 +153,10 @@ public sealed class VrcChatboxService
                 playNotificationSound);
             var endpoint = new IPEndPoint(ipAddress, configuration.TargetPort);
 
-            using var client = new UdpClient(endpoint.AddressFamily);
-            client.Send(packet, packet.Length, endpoint);
+            sendPacket(packet, endpoint);
 
-            LastSentUtc = DateTime.UtcNow;
+            lastAttempt = clock.GetTimestamp();
+            LastSentUtc = clock.GetUtcNow().UtcDateTime;
             LastMessage = text;
             LastError = string.Empty;
             return true;
@@ -125,6 +167,12 @@ public sealed class VrcChatboxService
             Plugin.Log.Warning(exception, "Failed to send VRChat OSC chatbox message.");
             return false;
         }
+    }
+
+    private static void SendUdp(byte[] packet, IPEndPoint endpoint)
+    {
+        using var client = new UdpClient(endpoint.AddressFamily);
+        client.Send(packet, packet.Length, endpoint);
     }
 
     private bool IsChinese => configuration.DisplayLanguage == DisplayLanguage.Chinese;
