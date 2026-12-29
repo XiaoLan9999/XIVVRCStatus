@@ -11,13 +11,21 @@ public sealed class StatusProvider
 {
     private readonly Configuration configuration;
     private readonly ActionTrackerService actionTracker;
-    private DateTime? dutyStartedUtc;
+    private readonly DutyProgress dutyProgress = new();
 
     public StatusProvider(Configuration configuration, ActionTrackerService actionTracker)
     {
         this.configuration = configuration;
         this.actionTracker = actionTracker;
     }
+
+    internal bool UpdateDuty(DateTime utcNow)
+    {
+        var id = Plugin.PlayerState.IsLoaded ? Plugin.DutyState.ContentFinderCondition.RowId : 0u;
+        return dutyProgress.Update(id, id != 0 && Plugin.DutyState.IsDutyStarted, id != 0 && IsInCutscene(), utcNow);
+    }
+
+    internal void MarkSent() => dutyProgress.MarkSent();
 
     public bool TryCapture(out StatusSnapshot snapshot, out string error)
     {
@@ -124,26 +132,21 @@ public sealed class StatusProvider
     {
         if (!hasDuty)
         {
-            dutyStartedUtc = null;
             return (string.Empty, string.Empty);
         }
 
-        if (IsInCutscene())
+        if (dutyProgress.InCutscene)
         {
             return (L("Cutscene", "剧情中", "劇情中", "カットシーン中"), string.Empty);
         }
 
-        if (!Plugin.DutyState.IsDutyStarted)
+        if (dutyProgress.Elapsed is not { } elapsed)
         {
-            var hadStarted = dutyStartedUtc != null;
-            dutyStartedUtc = null;
-            return hadStarted
+            return dutyProgress.CompletionPending
                 ? (L("Duty complete", "副本结束", "副本結束", "コンテンツ終了"), string.Empty)
                 : (string.Empty, string.Empty);
         }
 
-        dutyStartedUtc ??= DateTime.UtcNow;
-        var elapsed = DateTime.UtcNow - dutyStartedUtc.Value;
         var elapsedText = elapsed.TotalHours >= 1
             ? elapsed.ToString(@"h\:mm\:ss", CultureInfo.InvariantCulture)
             : elapsed.ToString(@"mm\:ss", CultureInfo.InvariantCulture);
